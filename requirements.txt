@@ -1,0 +1,3 @@
+PyQt6>=6.7
+PyQt6-WebEngine          # 抖音解析用的內嵌瀏覽器（選用，但建議安裝）
+yt-dlp[default]>=2026.11.23

@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# 虛擬環境
+venv/
+.venv/
+env/
+
+# 程式產生的檔案
+mp3_downloader_error.log
+*.part
+*.ytdl
+
+# 下載或剪輯的音訊（避免誤傳到 GitHub）
+*.mp3
+*.m4a
+*.webm
+*.opus
+*.wav
+
+# 本機備份
+*_backup.py
+*_backup.txt
+
+# 編輯器 / 系統
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+.DS_Store
