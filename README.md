@@ -22,6 +22,15 @@
 - **影片剪輯（MP4 專屬分頁）**：大畫面播放與逐格瀏覽、波形時間軸選取範圍；快速無損或精準剪輯；解析度（1080p／720p／480p／360p）、旋轉、水平翻轉、播放速度（0.5～2 倍）、影像淡入淡出（旋轉、翻轉、速度可即時預覽）；保留／移除聲音、音量調整、聲音淡入淡出；畫質選擇；匯出 MP4、GIF、MP3 或擷取目前畫面為 PNG／JPG，皆有進度條並可取消
 - **穩定性**：同名但來源不同的檔案不會被覆蓋；下載過程的中間檔放在暫存資料夾，不會誤刪資料夾中的同名檔案；未預期錯誤會記錄到 `mp3_downloader_error.log` 而不閃退；在終端機按 Ctrl+C 會正常關閉
 
+## 快速啟動
+
+先安裝 Python 3.10 以上與 FFmpeg（見下方「安裝」），然後：
+
+- **Windows**：雙擊 `run.bat`
+- **macOS／Linux**：在終端機執行 `./run.sh`（或 `bash run.sh`）
+
+第一次執行會自動建立虛擬環境（`venv` 資料夾）並安裝 `requirements.txt` 的套件，需要幾分鐘；之後會直接啟動，只有 `requirements.txt` 變更時才重新安裝。缺少 FFmpeg、YouTube 需要的 JavaScript 執行環境，或 Linux 缺少 Qt 相依套件時，會先顯示提示。程式異常結束時，`run.bat` 會停住視窗讓你看錯誤訊息。
+
 ## 安裝
 
 需要 Python 3.10 以上與 FFmpeg。
@@ -113,11 +122,14 @@ yt-dlp 內建的 Douyin 解析器目前無法使用：抖音網頁 API 受簽章
 | `pip install -r requirements.txt` 出現 `UnicodeDecodeError: 'cp950'` | 舊版 requirements.txt 含中文註解，pip 24 以 Big5 讀取 | 更新到最新版（已改為純英文），或執行 `python -m pip install --upgrade pip` |
 | 終端機出現 `Traceback … KeyboardInterrupt` | 在終端機按了 Ctrl+C | v2.1 起會正常關閉；從終端機複製文字請先選取再複製 |
 | 某網站突然無法下載 | 網站改版 | `pip install -U "yt-dlp[default]"` |
+| Linux：`Could not load the Qt platform plugin "xcb"` | 缺少 Qt 需要的系統函式庫 | `sudo apt install libxcb-cursor0` |
+| `run.sh` 顯示 `Permission denied` | 檔案沒有執行權限 | `chmod +x run.sh`，或改用 `bash run.sh` |
+| `run.bat` 顯示套件安裝失敗 | 網路問題或 venv 損壞 | 確認網路後刪除 `venv` 資料夾再重新執行 |
 | 其他未預期錯誤 | — | 程式不會閃退，詳細內容記錄在程式旁的 `mp3_downloader_error.log` |
 
 ## 版本紀錄
 
-- **v2.6**：新增 MP4 線上預覽影片（含影像／聲音雙串流同步）；新增「影片剪輯」分頁（逐格、精準剪輯、解析度、旋轉、翻轉、速度、影像與聲音淡入淡出、移除聲音、音量、畫質，匯出 MP4／GIF／MP3、擷取畫面）
+- **v2.6**：新增 MP4 線上預覽影片（含影像／聲音雙串流同步）；新增「影片剪輯」分頁（逐格、精準剪輯、解析度、旋轉、翻轉、速度、影像與聲音淡入淡出、移除聲音、音量、畫質，匯出 MP4／GIF／MP3、擷取畫面）；新增啟動檔 `run.bat`（Windows）與 `run.sh`（macOS／Linux），自動建立虛擬環境並安裝套件
 - **v2.5**：新增 MP4 影片下載（畫質選擇、相容性優先 H.264＋AAC、自動合併影音、抖音無浮水印 1080p）；檔案管理支援 MP4（類型欄、以預設程式開啟、MP4 標籤與封面、波形與剪輯）；中間檔改放暫存資料夾，避免誤刪同名檔案；同一來源重新下載會覆蓋舊檔
 - **v2.4**：避開抖音登入畫面（自動隱藏登入面板、被導向桌面版／登入頁時導回分享頁、只在出現驗證碼時顯示視窗）；抖音連結一律不交給 yt-dlp；視窗標題與日誌顯示版本號
 - **v2.3**：支援抖音（分享文字擷取網址、短連結、快速路徑與內嵌瀏覽器備援、無浮水印位址）；同名不同來源的檔案不再被覆蓋

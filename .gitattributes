@@ -1,0 +1,3 @@
+# 啟動檔的換行格式必須固定：Windows 批次檔用 CRLF，macOS／Linux 的 shell script 用 LF
+*.bat text eol=crlf
+*.sh  text eol=lf
