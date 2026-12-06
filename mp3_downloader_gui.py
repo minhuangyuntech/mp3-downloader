@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-MP3 下載器 v2（PyQt6 圖形介面版）
+MP3 下載器 v2.6（PyQt6 圖形介面版）
 
 功能
-  1. 下載：輸入一個網址 → 預覽（封面、標題、長度、上傳者、線上試聽）→ 下載成 MP3
-  2. 檔案管理：列出資料夾內的 MP3，可播放、重新命名、編輯標籤、刪除（移到資源回收筒）
+  1. 下載：輸入一個網址 → 預覽（封面、標題、長度、上傳者、線上試聽、線上預覽影片）→ 下載成 MP3 音訊或 MP4 影片
+  2. 檔案管理：列出資料夾內的 MP3／MP4，可播放、重新命名、編輯標籤、刪除（移到資源回收筒）
   3. 長度剪輯：設定開始／結束時間、預覽片段、淡入淡出，另存新檔或覆蓋原檔
+  4. 影片剪輯（MP4）：逐格瀏覽、快速無損或精準剪輯、解析度、旋轉、翻轉、速度、淡入淡出、
+     聲音調整，匯出 MP4／GIF／MP3 或擷取畫面
 
 核心使用 GitHub 開源專案 yt-dlp（https://github.com/yt-dlp/yt-dlp），
 支援 YouTube、SoundCloud、Bilibili、Bandcamp、Vimeo 等上千個網站，
@@ -56,15 +58,16 @@ from PyQt6.QtCore import (
 )
 from PyQt6.QtGui import (
     QColor, QDesktopServices, QFont, QGuiApplication, QKeySequence, QPainter, QPen,
-    QPixmap, QPolygonF, QShortcut,
+    QPixmap, QPolygonF, QShortcut, QTransform,
 )
 from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
+from PyQt6.QtMultimediaWidgets import QGraphicsVideoItem
 from PyQt6.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog,
+    QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog,
     QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame,
-    QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel,
-    QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar,
-    QPushButton, QSlider, QSplitter, QStyle, QTableWidget, QTableWidgetItem, QTabWidget, QTimeEdit,
+    QGraphicsScene, QGraphicsView, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel,
+    QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QRadioButton, QScrollArea, QSpinBox,
+    QPushButton, QSlider, QSplitter, QStackedWidget, QStyle, QTableWidget, QTableWidgetItem, QTabWidget, QTimeEdit,
     QVBoxLayout, QWidget,
 )
 
@@ -92,8 +95,11 @@ except ImportError:
 
 
 APP_NAME = "MP3 下載器"
-APP_VERSION = "2.4"
+APP_VERSION = "2.6"
 ERROR_LOG = Path(__file__).with_name("mp3_downloader_error.log")
+MEDIA_TYPES = [("MP3 音訊", "mp3"), ("MP4 影片", "mp4")]
+MEDIA_EXTS = (".mp3", ".mp4")
+VIDEO_QUALITIES = [("最佳畫質", None), ("1080p", 1080), ("720p", 720), ("480p", 480), ("360p", 360)]
 BITRATES = [("128 kbps", "128"), ("192 kbps（推薦）", "192"),
             ("256 kbps", "256"), ("320 kbps", "320"), ("最佳品質 VBR", "0")]
 BROWSERS = [("不使用", None), ("Chrome", "chrome"), ("Edge", "edge"),
@@ -179,10 +185,14 @@ def read_mp3_info(path: Path) -> dict:
 
 
 def read_cover(path: str) -> bytes | None:
-    """讀取 MP3 內嵌的封面圖。"""
+    """讀取 MP3／MP4 內嵌的封面圖。"""
     if mutagen is None:
         return None
     try:
+        if str(path).lower().endswith((".mp4", ".m4a")):
+            from mutagen.mp4 import MP4
+            covr = (MP4(str(path)).tags or {}).get("covr") or []
+            return bytes(covr[0]) if covr else None
         pics = ID3(path).getall("APIC")
         return pics[0].data if pics else None
     except Exception:
@@ -190,10 +200,19 @@ def read_cover(path: str) -> bytes | None:
 
 
 def mp3_source_url(path) -> str | None:
-    """讀取 MP3 標籤中記錄的來源網址（下載時由 FFmpegMetadata 寫入）。"""
+    """讀取 MP3／MP4 標籤中記錄的來源網址（下載時由 FFmpegMetadata 寫入）。"""
     if mutagen is None:
         return None
     try:
+        if str(path).lower().endswith((".mp4", ".m4a")):
+            from mutagen.mp4 import MP4
+            tags = MP4(str(path)).tags or {}
+            for key in ("\xa9cmt", "----:com.apple.iTunes:purl"):
+                for v in tags.get(key) or []:
+                    v = v.decode("utf-8", "ignore") if isinstance(v, (bytes, bytearray)) else str(v)
+                    if v.startswith("http"):
+                        return v
+            return None
         tags = ID3(str(path))
         for fr in tags.getall("TXXX"):
             if fr.desc.lower() == "purl" and fr.text:
@@ -287,7 +306,10 @@ def build_preview(ydl, info: dict, is_playlist: bool) -> dict:
         except Exception:
             thumb = None
     up = info.get("upload_date")
+    heights = [f.get("height") or 0 for f in (info.get("formats") or [info])
+               if f.get("vcodec") != "none"]
     return {
+        "max_height": max(heights) if heights else 0,
         "title": info.get("title") or "(無標題)",
         "uploader": info.get("uploader") or info.get("channel") or info.get("artist") or "-",
         "duration": info.get("duration"),
@@ -295,6 +317,7 @@ def build_preview(ydl, info: dict, is_playlist: bool) -> dict:
         "upload_date": f"{up[:4]}-{up[4:6]}-{up[6:]}" if up and len(up) == 8 else "-",
         "webpage_url": info.get("webpage_url") or info.get("original_url"),
         "stream_url": stream,
+        **dict(zip(("video_url", "audio_url"), pick_preview_streams(info))),
         "thumbnail": thumb,
         "is_playlist": is_playlist,
     }
@@ -343,6 +366,7 @@ class DownloadWorker(QObject):
         self.url, self.opt, self.need_meta, self.prepared = url, opt, need_meta, prepared
         self._cancel = False
         self._final: str | None = None
+        self._finaldir: str | None = None
 
     def cancel(self) -> None:
         self._cancel = True
@@ -358,7 +382,11 @@ class DownloadWorker(QObject):
             spd = f"{speed / 1048576:.2f} MB/s" if speed else "-- MB/s"
             size = (f"{done / 1048576:.1f} / {total / 1048576:.1f} MB" if total
                     else f"{done / 1048576:.1f} MB")
-            self.progress.emit(pct, f"下載中　{size}　{spd}")
+            fmt = d.get("info_dict") or {}
+            v, a = fmt.get("vcodec"), fmt.get("acodec")
+            what = ("下載影片" if v not in (None, "none") and a == "none" else
+                    "下載音訊" if a not in (None, "none") and v == "none" else "下載中")
+            self.progress.emit(pct, f"{what}　{size}　{spd}")
         elif d["status"] == "finished":
             self.progress.emit(100, "下載完成")
 
@@ -366,25 +394,48 @@ class DownloadWorker(QObject):
         pp = d.get("postprocessor")
         if d["status"] == "started" and pp == "ExtractAudio":
             self.progress.emit(-1, "轉檔為 MP3 中…")
+        elif d["status"] == "started" and pp == "Merger":
+            self.progress.emit(-1, "合併影片與音訊中…")
+        elif d["status"] == "started" and pp == "VideoRemuxer":
+            self.progress.emit(-1, "轉換為 MP4 中…")
         elif d["status"] == "started" and pp == "EmbedThumbnail":
             self.progress.emit(-1, "嵌入封面中…")
         elif d["status"] == "finished" and pp == "MoveFiles":
-            self._final = (d.get("info_dict") or {}).get("filepath")
+            info = d.get("info_dict") or {}
+            self._final = info.get("filepath")
+            self._finaldir = info.get("__finaldir")
 
     def run(self) -> None:
         o = self.opt
         try:
             out = Path(o["output_dir"]).expanduser().resolve()
             out.mkdir(parents=True, exist_ok=True)
-            pps = [
-                {"key": "FFmpegExtractAudio", "preferredcodec": "mp3",
-                 "preferredquality": o["bitrate"]},
-                {"key": "FFmpegMetadata", "add_metadata": True},
-            ]
+            media = o.get("media", "mp3")
+            if media == "mp4":
+                # 影片：最佳影像＋最佳音訊，合併／轉封裝為 MP4
+                pps = [{"key": "FFmpegVideoRemuxer", "preferedformat": "mp4"}]
+            else:
+                pps = [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3",
+                        "preferredquality": o["bitrate"]}]
+            pps.append({"key": "FFmpegMetadata", "add_metadata": True})
             if o["thumbnail"]:
                 pps.append({"key": "EmbedThumbnail"})
-            opts = base_ydl_opts(o, self.log.emit) | {
-                "paths": {"home": str(out)},
+            media_opts = {}
+            if media == "mp4":
+                h = o.get("height")
+                res = f"res:{h}" if h else "res"
+                media_opts = {
+                    "format": "bv*+ba/b",
+                    # 相容性優先：H.264＋AAC（Windows 內建播放器、手機、剪輯軟體都能用）
+                    "format_sort": ["vcodec:h264", res, "acodec:aac"] if o.get("compat", True) else [res],
+                    "merge_output_format": "mp4",
+                }
+            # 中間檔（下載中的影片、轉檔前的原始檔）放在暫存資料夾，
+            # 轉檔刪除原始檔時才不會誤刪輸出資料夾裡同名的 MP4
+            tmpdir = out / ".mp3dl-temp"
+            opts = base_ydl_opts(o, self.log.emit) | media_opts | {
+                "paths": {"home": str(out), "temp": str(tmpdir)},
+                "overwrites": True,          # 同一來源重新下載（例如換畫質）時覆蓋舊檔
                 "outtmpl": "%(title).150B.%(ext)s",
                 "postprocessors": pps,
                 "writethumbnail": o["thumbnail"],
@@ -406,16 +457,47 @@ class DownloadWorker(QObject):
                     self.meta.emit(build_preview(ydl, info, is_pl) | {"url": self.url})
                 if self._cancel:
                     raise DownloadCancelled("使用者已取消")
+                if media == "mp4":
+                    fmts = info.get("formats") or [info]
+                    if all(f.get("vcodec") == "none" for f in fmts):
+                        raise ValueError("這個網址只有音訊，沒有影片可下載成 MP4，請改選「MP3 音訊」")
+                    if info.get("extractor_key") == "Douyin":
+                        self.progress.emit(-1, "確認抖音可用的畫質…")
+                        info["url"] = douyin_video_url(info, o.get("height"))
                 # 避免覆蓋「同名但來源不同」的既有檔案（例如兩支標題相同的抖音影片）
-                target = Path(ydl.prepare_filename(info)).with_suffix(".mp3")
+                target = Path(ydl.prepare_filename(info)).with_suffix("." + media)
                 if target.exists() and mp3_source_url(target) != info.get("webpage_url"):
                     ydl.params["outtmpl"]["default"] = "%(title).140B (%(id)s).%(ext)s"
-                    self.log.emit(f"已有同名檔案「{target.name}」，新檔名會加上影片 ID")
-                result = ydl.process_ie_result(info, download=True)
-            path = self._final
-            if not path:
-                reqs = (result or {}).get("requested_downloads") or []
-                path = reqs[0].get("filepath") if reqs else None
+                    target = Path(ydl.prepare_filename(info)).with_suffix("." + media)
+                    self.log.emit(f"已有同名檔案，新檔名會加上影片 ID：{target.name}")
+                if media == "mp3":
+                    # MP3 模式會先下載原始檔（例如 標題.mp4）再轉檔並刪除原始檔；
+                    # 原始檔改用含影片 ID 的獨特名稱，才不會誤刪或誤轉資料夾裡同名的 MP4
+                    tmpl = ydl.params["outtmpl"]["default"]
+                    ydl.params["outtmpl"]["default"] = tmpl.replace(".%(ext)s", ".mp3dl-%(id)s.%(ext)s")
+                try:
+                    result = ydl.process_ie_result(info, download=True)
+                finally:
+                    try:
+                        tmpdir.rmdir()        # 暫存資料夾已空就移除
+                    except OSError:
+                        pass
+            # 最終檔案位置：以 requested_downloads 為準（MoveFiles 事件回報的可能仍是暫存路徑）
+            reqs = (result or {}).get("requested_downloads") or []
+            path = reqs[0].get("filepath") if reqs else None
+            if (not path or not Path(path).exists()) and self._final:
+                cand = Path(self._final)
+                if not cand.exists() and self._finaldir:
+                    cand = Path(self._finaldir) / cand.name
+                path = str(cand)
+            if media == "mp3" and path and Path(path).exists() and not same_path(path, target):
+                try:                          # 轉檔完成：改回正常檔名
+                    os.replace(path, target)
+                except OSError:               # 例如舊檔正在播放而被鎖定 → 改用不重複的檔名
+                    alt = unique_path(target)
+                    os.replace(path, alt)
+                    target = alt
+                path = str(target)
             if path and Path(path).exists():
                 self.done.emit(path)
             else:
@@ -616,6 +698,10 @@ def douyin_item_to_info(item: dict, aweme_id: str) -> dict:
         "http_headers": {"User-Agent": DOUYIN_MOBILE_UA, "Referer": "https://m.douyin.com/"},
         "uploader": (item.get("author") or {}).get("nickname"),
         "duration": dur or None,
+        "width": v.get("width") or None,
+        "height": v.get("height") or None,
+        "vcodec": "h264",
+        "acodec": "aac",
         "thumbnail": cover,
         "upload_date": datetime.fromtimestamp(int(ct)).strftime("%Y%m%d") if ct else None,
         "webpage_url": f"https://www.douyin.com/video/{aweme_id}",
@@ -624,6 +710,30 @@ def douyin_item_to_info(item: dict, aweme_id: str) -> dict:
         "extractor": "douyin",
         "extractor_key": "Douyin",
     }
+
+
+def douyin_video_url(info: dict, height: int | None) -> str:
+    """
+    抖音 MP4：依畫質選擇 /play/ 的 ratio（1080p / 720p / 540p）。
+    2026-12-06 實測同一支影片：1080p→1920×1080、720p→1280×720、540p→1024×576。
+    非 720p 時先用 Range 請求確認可用，否則沿用原本的 720p 位址。
+    """
+    url = info.get("url") or ""
+    if "ratio=" not in url:
+        return url
+    want = "1080p" if not height or height >= 1080 else "720p" if height >= 720 else "540p"
+    cand = re.sub(r"ratio=[^&]*", f"ratio={want}", url)
+    if cand == url:
+        return url
+    try:
+        with _http(cand, {**(info.get("http_headers") or {}), "Range": "bytes=0-1023"}, timeout=10) as r:
+            head = r.read(1024)
+            if r.status in (200, 206) and (b"ftyp" in head[:64] or
+                                           "video" in (r.headers.get("Content-Type") or "")):
+                return cand
+    except Exception:
+        pass
+    return url
 
 
 # 注入頁面：攔截頁面自己發出的 /aweme/v1/ 請求（新版頁面改由前端取資料時使用）
@@ -658,7 +768,8 @@ _DY_FIND_JS = r"""
       author: {nickname: it.author && it.author.nickname},
       music: it.music ? {title: it.music.title, author: it.music.author} : null,
       video: {play_addr: it.video.play_addr, cover: it.video.cover, origin_cover: it.video.origin_cover,
-              duration: it.video.duration}, duration: it.duration}); } }
+              duration: it.video.duration, width: it.video.width, height: it.video.height},
+      duration: it.duration}); } }
   for (var j = 0; j < srcs.length; j++) { var p = find(srcs[j], 0, false);
     if (p && p.images && p.images.length) return JSON.stringify({aweme_id: String(p.aweme_id), no_video: true}); }
   var cap = document.querySelector('iframe[src*="captcha" i], iframe[src*="verify" i], [id*="captcha" i], ' +
@@ -893,6 +1004,7 @@ class DouyinResolver(QObject):
 # ---------------------------------------------------------------------------
 class PlayerBar(QFrame):
     error = pyqtSignal(str)
+    video_detached = pyqtSignal()        # 不再輸出影片畫面（改播其他內容或停止）
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -905,6 +1017,12 @@ class PlayerBar(QFrame):
         self._pending_seek: int | None = None
         self._stop_at: int | None = None
         self._dragging = False
+        self._video_on = False
+        self._aux: QMediaPlayer | None = None   # 影像、聲音分開時的聲音播放器
+        self._aux_audio: QAudioOutput | None = None
+        self._sync_timer = QTimer(self)
+        self._sync_timer.setInterval(1000)
+        self._sync_timer.timeout.connect(self._sync_aux)
 
         self.cover = QLabel()
         self.cover.setFixedSize(56, 56)
@@ -947,7 +1065,7 @@ class PlayerBar(QFrame):
 
         self.play_btn.clicked.connect(self.toggle)
         self.stop_btn.clicked.connect(self.stop)
-        self.vol.valueChanged.connect(lambda v: self.audio.setVolume(v / 100))
+        self.vol.valueChanged.connect(self._on_volume)
         self.slider.sliderPressed.connect(self._on_press)
         self.slider.sliderReleased.connect(self._on_release)
         self.slider.sliderMoved.connect(lambda v: self._update_time(v))
@@ -962,6 +1080,9 @@ class PlayerBar(QFrame):
     def play_file(self, path: str, start_ms: int | None = None, stop_ms: int | None = None) -> None:
         path = str(path)
         same = self._kind == "file" and self._current and same_path(self._current, path)
+        if self._video_on:
+            same = False
+            self._detach_video()
         if not same:
             self.player.stop()
             self.player.setSource(QUrl.fromLocalFile(path))
@@ -982,6 +1103,7 @@ class PlayerBar(QFrame):
         self.player.play()
 
     def play_url(self, url: str, title: str, cover: QPixmap | None) -> None:
+        self._detach_video()
         self.player.stop()
         self.player.setSource(QUrl(url))
         self._current, self._kind = url, "url"
@@ -989,6 +1111,53 @@ class PlayerBar(QFrame):
         self._set_title(f"[試聽] {title}")
         self._set_cover(cover)
         self.player.play()
+
+    def play_video(self, video_url: str, audio_url: str | None, title: str,
+                   cover: QPixmap | None, video_item) -> None:
+        """線上預覽影片：畫面輸出到 video_item；影像與聲音分開時用第二個播放器同步播放聲音。"""
+        self._detach_video(emit=False)
+        self.player.stop()
+        self.player.setVideoOutput(video_item)
+        self._video_on = True
+        self.player.setSource(QUrl(video_url))
+        self._current, self._kind = video_url, "url"
+        self._stop_at = None
+        self._set_title(f"[影片預覽] {title}")
+        self._set_cover(cover)
+        if audio_url:
+            self._aux = QMediaPlayer(self)
+            self._aux_audio = QAudioOutput(self)
+            self._aux.setAudioOutput(self._aux_audio)
+            self._aux_audio.setVolume(self.vol.value() / 100)
+            self._aux.setSource(QUrl(audio_url))
+            self._sync_timer.start()
+        self.player.play()
+
+    def _detach_video(self, emit: bool = True) -> None:
+        if self._aux is not None:
+            self._sync_timer.stop()
+            self._aux.stop()
+            self._aux.setSource(QUrl())
+            self._aux.deleteLater()
+            self._aux_audio.deleteLater()
+            self._aux = self._aux_audio = None
+        if self._video_on:
+            self.player.stop()
+            self.player.setVideoOutput(None)
+            self._video_on = False
+            if emit:
+                self.video_detached.emit()
+
+    def _sync_aux(self) -> None:
+        """修正兩個播放器之間的時間差（超過 0.3 秒就對齊）。"""
+        if self._aux is not None and self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            if abs(self._aux.position() - self.player.position()) > 300:
+                self._aux.setPosition(self.player.position())
+
+    def _on_volume(self, v: int) -> None:
+        self.audio.setVolume(v / 100)
+        if self._aux_audio is not None:
+            self._aux_audio.setVolume(v / 100)
 
     def is_playing_file(self, path) -> bool:
         return self._kind == "file" and bool(self._current) and same_path(self._current, path)
@@ -1002,6 +1171,7 @@ class PlayerBar(QFrame):
             return
         if path is not None and not self.is_playing_file(path):
             return
+        self._detach_video()
         self.player.stop()
         self.player.setSource(QUrl())
         self._current = self._kind = None
@@ -1026,6 +1196,8 @@ class PlayerBar(QFrame):
     def seek(self, ms: int) -> None:
         self._stop_at = None
         self.player.setPosition(int(ms))
+        if self._aux is not None:
+            self._aux.setPosition(int(ms))
         if self.player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
             self.player.play()
 
@@ -1053,6 +1225,8 @@ class PlayerBar(QFrame):
         self._dragging = False
         self._stop_at = None
         self.player.setPosition(self.slider.value())
+        if self._aux is not None:
+            self._aux.setPosition(self.slider.value())
 
     def _on_position(self, pos: int) -> None:
         if not self._dragging:
@@ -1069,6 +1243,14 @@ class PlayerBar(QFrame):
     def _on_state(self, state) -> None:
         self.play_btn.setIcon(self._icon_pause if state == QMediaPlayer.PlaybackState.PlayingState
                               else self._icon_play)
+        if self._aux is not None:                 # 聲音播放器跟著影像播放器
+            if state == QMediaPlayer.PlaybackState.PlayingState:
+                self._aux.setPosition(self.player.position())
+                self._aux.play()
+            elif state == QMediaPlayer.PlaybackState.PausedState:
+                self._aux.pause()
+            else:
+                self._aux.stop()
 
     def _on_status(self, status) -> None:
         if self._pending_seek is not None and status in (
@@ -1093,10 +1275,15 @@ class TagDialog(QDialog):
         self.path = path
         self.setWindowTitle(f"編輯標籤 - {Path(path).name}")
         self.setMinimumWidth(420)
-        try:
-            self.tags = EasyID3(path)
-        except ID3NoHeaderError:
-            self.tags = EasyID3()
+        self.is_mp4 = path.lower().endswith((".mp4", ".m4a"))
+        if self.is_mp4:
+            from mutagen.easymp4 import EasyMP4
+            self.tags = EasyMP4(path)
+        else:
+            try:
+                self.tags = EasyID3(path)
+            except ID3NoHeaderError:
+                self.tags = EasyID3()
         form = QFormLayout(self)
         self.edits: dict[str, QLineEdit] = {}
         for key, label in self.FIELDS:
@@ -1115,7 +1302,10 @@ class TagDialog(QDialog):
                 self.tags[key] = v
             elif key in self.tags:
                 del self.tags[key]
-        self.tags.save(self.path, v2_version=3)
+        if self.is_mp4:
+            self.tags.save()
+        else:
+            self.tags.save(self.path, v2_version=3)
 
 
 class SortItem(QTableWidgetItem):
@@ -1565,6 +1755,929 @@ class WaveformWidget(QWidget):
             super().keyPressEvent(e)
 
 
+# ---------------------------------------------------------------------------
+# 影片：預覽畫面、資訊、FFmpeg 參數
+# ---------------------------------------------------------------------------
+SPEEDS = [("0.5 倍", 0.5), ("0.75 倍", 0.75), ("正常", 1.0), ("1.25 倍", 1.25), ("1.5 倍", 1.5), ("2 倍", 2.0)]
+ROTATIONS = [("不旋轉", 0), ("順時針 90°", 90), ("180°", 180), ("逆時針 90°", 270)]
+EDIT_RESOLUTIONS = [("原始", None), ("1080p", 1080), ("720p", 720), ("480p", 480), ("360p", 360)]
+EDIT_QUALITIES = [("高畫質（檔案較大）", 18), ("標準（推薦）", 23), ("小檔案", 28)]
+VIDEO_OPEN_FILTER = "影片 (*.mp4 *.m4v *.mov *.mkv *.webm);;所有檔案 (*)"
+
+
+class VideoView(QGraphicsView):
+    """可即時旋轉／翻轉的影片畫面（QGraphicsVideoItem）。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setScene(QGraphicsScene(self))
+        self.item = QGraphicsVideoItem()
+        self.scene().addItem(self.item)
+        self.setBackgroundBrush(QColor("#111111"))
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        self._rot, self._flip = 0, False
+        self.item.nativeSizeChanged.connect(lambda _s: self._apply())
+
+    def set_transform(self, rotation: int, hflip: bool) -> None:
+        self._rot, self._flip = rotation, hflip
+        self._apply()
+
+    def _apply(self) -> None:
+        ns = self.item.nativeSize()
+        if ns.isValid() and not ns.isEmpty():
+            self.item.setSize(ns)
+        c = self.item.boundingRect().center()
+        t = QTransform().translate(c.x(), c.y())
+        if self._flip:                       # 與匯出相同順序：先旋轉、再水平翻轉
+            t.scale(-1, 1)
+        t.rotate(self._rot)
+        t.translate(-c.x(), -c.y())
+        self.item.setTransform(t)
+        self.scene().setSceneRect(self.item.sceneBoundingRect())
+        self.fitInView(self.item.sceneBoundingRect(), Qt.AspectRatioMode.KeepAspectRatio)
+
+    def resizeEvent(self, e) -> None:
+        super().resizeEvent(e)
+        self._apply()
+
+
+def find_ffprobe(ffmpeg: str | None = None) -> str | None:
+    p = shutil.which("ffprobe")
+    if p:
+        return p
+    if ffmpeg:
+        cand = Path(ffmpeg).with_name("ffprobe.exe" if sys.platform.startswith("win") else "ffprobe")
+        if cand.exists():
+            return str(cand)
+    return None
+
+
+def _parse_rate(s) -> float:
+    try:
+        if s and "/" in s:
+            a, b = s.split("/")
+            return float(a) / float(b) if float(b) else 0.0
+        return float(s or 0)
+    except ValueError:
+        return 0.0
+
+
+def probe_video(path: str, ffprobe: str) -> dict:
+    """用 ffprobe 讀取影片資訊（解析度、影格率、編碼、長度、旋轉、軌道編號）。"""
+    kw = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform.startswith("win") else {}
+    cmd = [ffprobe, "-v", "error", "-show_entries",
+           "stream=index,codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate:"
+           "stream_disposition=attached_pic:stream_tags=rotate:stream_side_data=rotation:"
+           "format=duration,bit_rate,size", "-of", "json", path]
+    r = subprocess.run(cmd, capture_output=True, timeout=20, **kw)
+    j = json.loads(r.stdout.decode("utf-8", "ignore") or "{}")
+    streams = j.get("streams") or []
+    v = next((s for s in streams if s.get("codec_type") == "video"
+              and not (s.get("disposition") or {}).get("attached_pic")), None)
+    a = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    if v is None:
+        raise ValueError("這個檔案沒有影像軌，請改用「檔案管理與剪輯」分頁剪輯")
+    rot = 0
+    for sd in v.get("side_data_list") or []:
+        if "rotation" in sd:
+            rot = int(round(float(sd["rotation"])))
+    if not rot and (v.get("tags") or {}).get("rotate"):
+        rot = int((v.get("tags") or {})["rotate"])
+    rot %= 360
+    fmt = j.get("format") or {}
+    w, h = int(v.get("width") or 0), int(v.get("height") or 0)
+    disp_w, disp_h = (h, w) if rot in (90, 270) else (w, h)
+    fps = _parse_rate(v.get("avg_frame_rate")) or _parse_rate(v.get("r_frame_rate")) or 30.0
+    return {
+        "vindex": v["index"], "aindex": a["index"] if a else None,
+        "width": disp_w, "height": disp_h, "fps": fps,
+        "vcodec": v.get("codec_name"), "acodec": a.get("codec_name") if a else None,
+        "duration_ms": int(float(fmt.get("duration") or 0) * 1000),
+        "bitrate": int(fmt.get("bit_rate") or 0), "size": int(fmt.get("size") or 0),
+        "rotation": rot,
+    }
+
+
+def atempo_chain(speed: float) -> list[str]:
+    """atempo 每段只能 0.5～2.0 倍，超出範圍時串接多段。"""
+    out, s = [], speed
+    while s > 2.0:
+        out.append("atempo=2.0")
+        s /= 2.0
+    while s < 0.5:
+        out.append("atempo=0.5")
+        s /= 0.5
+    if abs(s - 1.0) > 1e-6:
+        out.append(f"atempo={s:.4f}")
+    return out
+
+
+def _video_filters(info: dict, o: dict, out_dur: float, for_export: bool = True) -> list[str]:
+    vf = []
+    h = o.get("height")
+    if for_export and h and min(info["width"], info["height"]) > h:   # 只縮小、不放大
+        vf.append(f"scale=-2:{h}" if info["width"] >= info["height"] else f"scale={h}:-2")
+    rot = o.get("rotate", 0)
+    if rot == 90:
+        vf.append("transpose=1")
+    elif rot == 180:
+        vf.append("transpose=1,transpose=1")
+    elif rot == 270:
+        vf.append("transpose=2")
+    if o.get("hflip"):
+        vf.append("hflip")
+    spd = o.get("speed", 1.0)
+    if abs(spd - 1.0) > 1e-6:
+        vf.append(f"setpts=PTS/{spd}")
+    if for_export and o.get("vfade_in"):
+        vf.append(f"fade=t=in:st=0:d={o['vfade_in']}")
+    if for_export and o.get("vfade_out"):
+        vf.append(f"fade=t=out:st={max(0.0, out_dur - o['vfade_out']):.3f}:d={o['vfade_out']}")
+    return vf
+
+
+def _audio_filters(o: dict, out_dur: float) -> list[str]:
+    af = atempo_chain(o.get("speed", 1.0))
+    if o.get("volume_db"):
+        af.append(f"volume={o['volume_db']}dB")
+    if o.get("afade_in"):
+        af.append(f"afade=t=in:st=0:d={o['afade_in']}")
+    if o.get("afade_out"):
+        af.append(f"afade=t=out:st={max(0.0, out_dur - o['afade_out']):.3f}:d={o['afade_out']}")
+    return af
+
+
+def edit_needs_reencode(o: dict) -> bool:
+    """是否需要重新編碼影像（精準剪輯或套用任何畫面效果）。"""
+    return bool(o.get("precise") or o.get("height") or o.get("rotate") or o.get("hflip")
+                or abs(o.get("speed", 1.0) - 1.0) > 1e-6 or o.get("vfade_in") or o.get("vfade_out"))
+
+
+def _range_args(src: str, o: dict) -> tuple[list[str], float]:
+    s = o["start_ms"] / 1000
+    d = max(0.05, (o["end_ms"] - o["start_ms"]) / 1000)
+    return ["-ss", f"{s:.3f}", "-t", f"{d:.3f}", "-i", src], d / o.get("speed", 1.0)
+
+
+def build_video_export_args(src: str, out: str, info: dict, o: dict) -> list[str]:
+    """匯出 MP4 的 FFmpeg 參數（不含 -y／-progress 等共用參數）。"""
+    args, out_dur = _range_args(src, o)
+    args += ["-map", f"0:{info['vindex']}"]
+    keep_audio = o.get("keep_audio", True) and info.get("aindex") is not None
+    if keep_audio:
+        args += ["-map", f"0:{info['aindex']}"]
+    args += ["-map_metadata", "0"]
+    if edit_needs_reencode(o):
+        args += ["-c:v", "libx264", "-preset", "medium", "-crf", str(o.get("crf", 23)), "-pix_fmt", "yuv420p"]
+        vf = _video_filters(info, o, out_dur)
+        if vf:
+            args += ["-vf", ",".join(vf)]
+    else:
+        args += ["-c:v", "copy"]             # 快速無損：起點對齊關鍵影格
+    if keep_audio:
+        af = _audio_filters(o, out_dur)
+        if af:
+            args += ["-c:a", "aac", "-b:a", "192k", "-af", ",".join(af)]
+        else:
+            args += ["-c:a", "copy"]
+    else:
+        args += ["-an"]
+    return args + ["-movflags", "+faststart", out]
+
+
+def build_gif_args(src: str, out: str, info: dict, o: dict, width: int = 480, fps: int = 12) -> list[str]:
+    args, out_dur = _range_args(src, o)
+    vf = _video_filters(info, o, out_dur, for_export=False)
+    landscape = (info["width"] >= info["height"]) != (o.get("rotate", 0) in (90, 270))
+    vf += [f"fps={fps}", f"scale={width}:-1:flags=lanczos" if landscape else f"scale=-1:{width}:flags=lanczos"]
+    graph = ",".join(vf) + ",split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4"
+    return args + ["-map", f"0:{info['vindex']}", "-vf", graph, "-loop", "0", out]
+
+
+def build_snapshot_args(src: str, out: str, info: dict, o: dict, pos_ms: int) -> list[str]:
+    vf = _video_filters(info, {"rotate": o.get("rotate", 0), "hflip": o.get("hflip")}, 0, for_export=False)
+    args = ["-ss", f"{pos_ms / 1000:.3f}", "-i", src, "-map", f"0:{info['vindex']}", "-frames:v", "1"]
+    if vf:
+        args += ["-vf", ",".join(vf)]
+    if out.lower().endswith((".jpg", ".jpeg")):
+        args += ["-q:v", "2"]
+    return args + [out]
+
+
+def build_mp3_args(src: str, out: str, info: dict, o: dict) -> list[str]:
+    args, out_dur = _range_args(src, o)
+    args += ["-map", f"0:{info['aindex']}", "-vn"]
+    af = _audio_filters(o, out_dur)
+    if af:
+        args += ["-af", ",".join(af)]
+    return args + ["-c:a", "libmp3lame", "-b:a", "192k", "-map_metadata", "0", "-id3v2_version", "3", out]
+
+
+def pick_preview_streams(info: dict) -> tuple[str | None, str | None]:
+    """
+    線上預覽影片用的串流：優先選同時有影像與聲音的單一檔案（720p 以下、MP4／H.264 優先）；
+    沒有的話選「純影像＋純聲音」兩條串流，由播放器同步播放。
+    """
+    fmts = [f for f in (info.get("formats") or [info]) if f.get("url")]
+    ok = lambda f: (f.get("protocol") or "https") in ("http", "https", "m3u8", "m3u8_native")
+    has_v = lambda f: f.get("vcodec") != "none"
+    has_a = lambda f: f.get("acodec") != "none"
+
+    def vscore(f):
+        h = f.get("height") or 0
+        return (h <= 720, f.get("ext") == "mp4",
+                str(f.get("vcodec") or "").startswith(("avc", "h264")), h if h <= 720 else -h)
+
+    prog = [f for f in fmts if ok(f) and has_v(f) and has_a(f)]
+    if prog:
+        return max(prog, key=vscore)["url"], None
+    vids = [f for f in fmts if ok(f) and has_v(f) and f.get("acodec") == "none"]
+    auds = [f for f in fmts if ok(f) and f.get("vcodec") == "none" and has_a(f)]
+    if vids:
+        a = max(auds, key=lambda f: (f.get("ext") in ("m4a", "mp4"), f.get("abr") or f.get("tbr") or 0)) if auds else None
+        return max(vids, key=vscore)["url"], (a["url"] if a else None)
+    return None, None
+
+
+class FfmpegJob(QObject):
+    """在背景執行 FFmpeg 並回報進度（解析 -progress 輸出）。"""
+    progress = pyqtSignal(int)          # 0～100；-1 表示無法估計
+    done = pyqtSignal(bool, str)        # 成功與否、錯誤訊息
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.proc: QProcess | None = None
+        self.total_ms = 0
+        self._cancelled = False
+
+    def running(self) -> bool:
+        return self.proc is not None
+
+    def start(self, ffmpeg: str, args: list[str], total_ms: int) -> None:
+        self.total_ms, self._cancelled = total_ms, False
+        self.proc = QProcess(self)
+        self.proc.setProgram(ffmpeg)
+        self.proc.setArguments(["-hide_banner", "-nostdin", "-y", "-progress", "pipe:1", "-nostats"] + args)
+        self.proc.readyReadStandardOutput.connect(self._on_out)
+        self.proc.finished.connect(self._on_finished)
+        self.proc.errorOccurred.connect(self._on_error)
+        self.progress.emit(-1 if total_ms <= 0 else 0)
+        self.proc.start()
+
+    def cancel(self) -> None:
+        if self.proc is not None:
+            self._cancelled = True
+            self.proc.kill()
+
+    def _on_out(self) -> None:
+        if self.proc is None or self.total_ms <= 0:
+            return
+        for line in bytes(self.proc.readAllStandardOutput()).decode("ascii", "ignore").splitlines():
+            if line.startswith(("out_time_us=", "out_time_ms=")):
+                try:
+                    pct = int(int(line.split("=", 1)[1]) / 1000 / self.total_ms * 100)
+                except ValueError:
+                    continue
+                self.progress.emit(max(0, min(99, pct)))
+
+    def _on_error(self, err) -> None:
+        if err == QProcess.ProcessError.FailedToStart:
+            self._finish(False, "無法執行 FFmpeg")
+
+    def _on_finished(self, code: int, _status) -> None:
+        err = bytes(self.proc.readAllStandardError()).decode("utf-8", "ignore") if self.proc else ""
+        if self._cancelled:
+            self._finish(False, "已取消")
+        elif code == 0:
+            self._finish(True, "")
+        else:
+            self._finish(False, "\n".join(err.strip().splitlines()[-6:]) or f"FFmpeg 錯誤（代碼 {code}）")
+
+    def _finish(self, ok: bool, msg: str) -> None:
+        if self.proc is None:
+            return
+        proc, self.proc = self.proc, None
+        proc.deleteLater()
+        self.done.emit(ok, msg)
+
+
+# ---------------------------------------------------------------------------
+# 分頁三：影片剪輯（MP4 專屬）
+# ---------------------------------------------------------------------------
+class VideoEditorTab(QWidget):
+    def __init__(self, main):
+        super().__init__()
+        self.main = main
+        self.path: str | None = None
+        self.info: dict | None = None
+        self._stop_at: int | None = None
+        self._dragging = False
+        self._job_out: str | None = None
+        self._job_what = ""
+        self.player = QMediaPlayer(self)
+        self.audio = QAudioOutput(self)
+        self.player.setAudioOutput(self.audio)
+        self.view = VideoView()
+        self.player.setVideoOutput(self.view.item)
+        self.job = FfmpegJob(self)
+        self.wave_loader = WaveformLoader(self)
+        self._build_ui()
+        self._set_enabled(False)
+
+    # ---- 介面 ----
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        top = QHBoxLayout()
+        top.addWidget(QLabel("影片："))
+        self.file_cb = QComboBox()
+        self.file_cb.setMinimumWidth(320)
+        self.file_cb.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.open_btn = QPushButton("開啟其他影片…")
+        self.reload_btn = QPushButton("重新整理清單")
+        top.addWidget(self.file_cb, 1)
+        top.addWidget(self.open_btn)
+        top.addWidget(self.reload_btn)
+        root.addLayout(top)
+
+        # 左：畫面、控制列、時間軸
+        left = QWidget()
+        lv = QVBoxLayout(left)
+        lv.setContentsMargins(0, 0, 0, 0)
+        self.view.setMinimumSize(480, 270)
+        lv.addWidget(self.view, 1)
+        ctrl = QHBoxLayout()
+        st = self.style()
+        self.prev_btn = QPushButton()
+        self.prev_btn.setIcon(st.standardIcon(QStyle.StandardPixmap.SP_MediaSeekBackward))
+        self.prev_btn.setToolTip("上一格（←；Shift+← 倒退 1 秒）")
+        self.play_btn = QPushButton()
+        self._icon_play = st.standardIcon(QStyle.StandardPixmap.SP_MediaPlay)
+        self._icon_pause = st.standardIcon(QStyle.StandardPixmap.SP_MediaPause)
+        self.play_btn.setIcon(self._icon_play)
+        self.play_btn.setToolTip("播放／暫停（空白鍵）")
+        self.next_btn = QPushButton()
+        self.next_btn.setIcon(st.standardIcon(QStyle.StandardPixmap.SP_MediaSeekForward))
+        self.next_btn.setToolTip("下一格（→；Shift+→ 前進 1 秒）")
+        for b in (self.prev_btn, self.play_btn, self.next_btn):
+            b.setFixedSize(40, 32)
+        self.slider = QSlider(Qt.Orientation.Horizontal)
+        self.slider.setRange(0, 0)
+        self.time_label = QLabel("0:00.0 / 0:00.0")
+        self.time_label.setMinimumWidth(120)
+        self.vol = QSlider(Qt.Orientation.Horizontal)
+        self.vol.setRange(0, 100)
+        self.vol.setValue(80)
+        self.vol.setFixedWidth(80)
+        for wdg in (self.prev_btn, self.play_btn, self.next_btn):
+            ctrl.addWidget(wdg)
+        ctrl.addWidget(self.slider, 1)
+        ctrl.addWidget(self.time_label)
+        ctrl.addWidget(QLabel("音量"))
+        ctrl.addWidget(self.vol)
+        lv.addLayout(ctrl)
+        self.timeline = WaveformWidget()
+        self.timeline.setMinimumHeight(120)
+        self.timeline.setMaximumHeight(170)
+        lv.addWidget(self.timeline)
+        hint = QLabel("時間軸：點擊跳轉 ｜ 拖曳選取範圍 ｜ 拖曳藍線微調 ｜ 滾輪縮放 ｜ 空白鍵播放／暫停 ｜ "
+                      "←／→ 逐格 ｜ Shift+←／→ 1 秒 ｜ I／O 設為開始／結束")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#7a8696; font-size:11px;")
+        lv.addWidget(hint)
+
+        # 右：設定
+        panel = QWidget()
+        pv = QVBoxLayout(panel)
+        info_box = QGroupBox("影片資訊")
+        ib = QVBoxLayout(info_box)
+        self.info_label = QLabel("尚未開啟影片")
+        self.info_label.setWordWrap(True)
+        self.info_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        ib.addWidget(self.info_label)
+        pv.addWidget(info_box)
+
+        rng = QGroupBox("剪輯範圍")
+        rg = QGridLayout(rng)
+        self.start_edit, self.end_edit = QTimeEdit(), QTimeEdit()
+        for e in (self.start_edit, self.end_edit):
+            e.setDisplayFormat("HH:mm:ss.zzz")
+        self.set_start_btn = QPushButton("設為目前畫面")
+        self.set_end_btn = QPushButton("設為目前畫面")
+        rg.addWidget(QLabel("開始："), 0, 0)
+        rg.addWidget(self.start_edit, 0, 1)
+        rg.addWidget(self.set_start_btn, 0, 2)
+        rg.addWidget(QLabel("結束："), 1, 0)
+        rg.addWidget(self.end_edit, 1, 1)
+        rg.addWidget(self.set_end_btn, 1, 2)
+        self.len_label = QLabel("片段長度：-")
+        self.len_label.setStyleSheet("font-weight:bold;")
+        rg.addWidget(self.len_label, 2, 0, 1, 3)
+        self.fast_rb = QRadioButton("快速無損（不重新編碼）")
+        self.precise_rb = QRadioButton("精準剪輯（重新編碼，畫面準確）")
+        self.fast_rb.setChecked(True)
+        self.mode_group = QButtonGroup(self)
+        self.mode_group.addButton(self.fast_rb)
+        self.mode_group.addButton(self.precise_rb)
+        rg.addWidget(self.fast_rb, 3, 0, 1, 3)
+        rg.addWidget(self.precise_rb, 4, 0, 1, 3)
+        pv.addWidget(rng)
+
+        vbox = QGroupBox("畫面")
+        vg = QFormLayout(vbox)
+        self.res_cb, self.rot_cb, self.speed_cb = QComboBox(), QComboBox(), QComboBox()
+        for cb, items in ((self.res_cb, EDIT_RESOLUTIONS), (self.rot_cb, ROTATIONS), (self.speed_cb, SPEEDS)):
+            for text, val in items:
+                cb.addItem(text, val)
+        self.speed_cb.setCurrentIndex(2)
+        self.hflip_chk = QCheckBox("水平翻轉（鏡像）")
+        self.vfade_in, self.vfade_out = QDoubleSpinBox(), QDoubleSpinBox()
+        vg.addRow("解析度：", self.res_cb)
+        vg.addRow("旋轉：", self.rot_cb)
+        vg.addRow("", self.hflip_chk)
+        vg.addRow("播放速度：", self.speed_cb)
+        vg.addRow("影像淡入：", self.vfade_in)
+        vg.addRow("影像淡出：", self.vfade_out)
+        pv.addWidget(vbox)
+
+        abox = QGroupBox("聲音")
+        ag = QFormLayout(abox)
+        self.keep_audio_chk = QCheckBox("保留聲音")
+        self.keep_audio_chk.setChecked(True)
+        self.vol_db = QSpinBox()
+        self.vol_db.setRange(-30, 20)
+        self.vol_db.setSuffix(" dB")
+        self.vol_db.setToolTip("正值放大、負值縮小；0 表示不調整")
+        self.afade_in, self.afade_out = QDoubleSpinBox(), QDoubleSpinBox()
+        for s in (self.vfade_in, self.vfade_out, self.afade_in, self.afade_out):
+            s.setRange(0, 30)
+            s.setSingleStep(0.5)
+            s.setDecimals(1)
+            s.setSuffix(" 秒")
+        ag.addRow("", self.keep_audio_chk)
+        ag.addRow("音量調整：", self.vol_db)
+        ag.addRow("聲音淡入：", self.afade_in)
+        ag.addRow("聲音淡出：", self.afade_out)
+        pv.addWidget(abox)
+
+        obox = QGroupBox("輸出")
+        og = QVBoxLayout(obox)
+        qrow = QHBoxLayout()
+        qrow.addWidget(QLabel("畫質："))
+        self.quality_cb = QComboBox()
+        for text, val in EDIT_QUALITIES:
+            self.quality_cb.addItem(text, val)
+        self.quality_cb.setCurrentIndex(1)
+        self.quality_cb.setToolTip("只在重新編碼影像時使用")
+        qrow.addWidget(self.quality_cb, 1)
+        og.addLayout(qrow)
+        self.mode_note = QLabel("")
+        self.mode_note.setWordWrap(True)
+        self.mode_note.setStyleSheet("color:#7a8696;")
+        og.addWidget(self.mode_note)
+        self.preview_btn = QPushButton("▶ 預覽片段")
+        self.export_btn = QPushButton("🎬 匯出 MP4…")
+        self.export_btn.setStyleSheet("QPushButton{font-weight:bold;}")
+        self.snap_btn = QPushButton("📷 擷取目前畫面…")
+        self.gif_btn = QPushButton("匯出 GIF…")
+        self.gif_btn.setToolTip("寬 480 像素、每秒 12 格，適合短片段")
+        self.mp3_btn = QPushButton("匯出聲音為 MP3…")
+        grid = QGridLayout()
+        grid.addWidget(self.preview_btn, 0, 0)
+        grid.addWidget(self.export_btn, 0, 1)
+        grid.addWidget(self.snap_btn, 1, 0)
+        grid.addWidget(self.gif_btn, 1, 1)
+        grid.addWidget(self.mp3_btn, 2, 0, 1, 2)
+        og.addLayout(grid)
+        self.job_bar = QProgressBar()
+        self.job_bar.setVisible(False)
+        self.cancel_job_btn = QPushButton("取消")
+        self.cancel_job_btn.setVisible(False)
+        jrow = QHBoxLayout()
+        jrow.addWidget(self.job_bar, 1)
+        jrow.addWidget(self.cancel_job_btn)
+        og.addLayout(jrow)
+        self.job_label = QLabel("")
+        self.job_label.setWordWrap(True)
+        og.addWidget(self.job_label)
+        pv.addWidget(obox)
+        pv.addStretch()
+        scroll = QScrollArea()
+        scroll.setWidget(panel)
+        scroll.setWidgetResizable(True)
+        scroll.setMinimumWidth(330)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+        split = QSplitter(Qt.Orientation.Horizontal)
+        split.addWidget(left)
+        split.addWidget(scroll)
+        split.setStretchFactor(0, 3)
+        split.setStretchFactor(1, 1)
+        split.setChildrenCollapsible(False)
+        root.addWidget(split, 1)
+
+        # 訊號
+        self.file_cb.activated.connect(lambda _i: self._on_file_chosen())
+        self.open_btn.clicked.connect(self._open_other)
+        self.reload_btn.clicked.connect(lambda: self.refresh_file_list(keep=True))
+        self.play_btn.clicked.connect(self.toggle)
+        self.prev_btn.clicked.connect(lambda: self.step_frames(-1))
+        self.next_btn.clicked.connect(lambda: self.step_frames(1))
+        self.vol.valueChanged.connect(lambda _v: self._update_preview_audio())
+        self.slider.sliderPressed.connect(lambda: setattr(self, "_dragging", True))
+        self.slider.sliderReleased.connect(self._on_slider_release)
+        self.slider.sliderMoved.connect(lambda v: self._update_time(v))
+        self.player.positionChanged.connect(self._on_position)
+        self.player.durationChanged.connect(lambda d: self.slider.setRange(0, d))
+        self.player.playbackStateChanged.connect(self._on_state)
+        self.player.errorOccurred.connect(
+            lambda e, m: e != QMediaPlayer.Error.NoError and self.job_label.setText(f"播放失敗：{m}"))
+        self.timeline.seekRequested.connect(self.seek)
+        self.timeline.rangeChanged.connect(self._on_timeline_range)
+        self.timeline.togglePlay.connect(self.toggle)
+        self.wave_loader.loaded.connect(self._on_wave_loaded)
+        self.wave_loader.failed.connect(lambda p, e: self._fallback_timeline() if p == self.path else None)
+        self.start_edit.timeChanged.connect(lambda _t: self._update_summary())
+        self.end_edit.timeChanged.connect(lambda _t: self._update_summary())
+        self.set_start_btn.clicked.connect(lambda: self.start_edit.setTime(ms_to_qtime(self.player.position())))
+        self.set_end_btn.clicked.connect(lambda: self.end_edit.setTime(ms_to_qtime(self.player.position())))
+        for w in (self.fast_rb, self.precise_rb, self.hflip_chk, self.keep_audio_chk):
+            w.toggled.connect(lambda _c: self._update_summary())
+        for cb in (self.res_cb, self.rot_cb, self.speed_cb, self.quality_cb):
+            cb.currentIndexChanged.connect(lambda _i: self._update_summary())
+        for s in (self.vfade_in, self.vfade_out, self.afade_in, self.afade_out):
+            s.valueChanged.connect(lambda _v: self._update_summary())
+        self.vol_db.valueChanged.connect(lambda _v: self._update_summary())
+        self.preview_btn.clicked.connect(self.preview_clip)
+        self.export_btn.clicked.connect(self.export_mp4)
+        self.snap_btn.clicked.connect(self.export_snapshot)
+        self.gif_btn.clicked.connect(self.export_gif)
+        self.mp3_btn.clicked.connect(self.export_mp3)
+        self.cancel_job_btn.clicked.connect(self.job.cancel)
+        self.job.progress.connect(self._on_job_progress)
+        self.job.done.connect(self._on_job_done)
+        ctx = Qt.ShortcutContext.WidgetWithChildrenShortcut
+        for key, fn in ((Qt.Key.Key_Left, lambda: self.step_frames(-1)), (Qt.Key.Key_Right, lambda: self.step_frames(1)),
+                        (QKeySequence("Shift+Left"), lambda: self.seek(self.player.position() - 1000)),
+                        (QKeySequence("Shift+Right"), lambda: self.seek(self.player.position() + 1000))):
+            QShortcut(QKeySequence(key), self, fn, context=ctx)
+
+    # ---- 檔案 ----
+    def refresh_file_list(self, keep: bool = True, select: str | None = None) -> None:
+        cur = select or (self.path if keep else None)
+        folder = self.main._folder()
+        files = []
+        if folder.exists():
+            files = sorted((p for p in folder.rglob("*.mp4") if p.is_file() and not any(
+                part.startswith((".", "~")) for part in p.relative_to(folder).parts)),
+                key=lambda p: p.stat().st_mtime, reverse=True)[:2000]
+        self.file_cb.blockSignals(True)
+        self.file_cb.clear()
+        self.file_cb.addItem("（請選擇 MP4 影片）", None)
+        for p in files:
+            self.file_cb.addItem(str(p.relative_to(folder)), str(p))
+        if cur and not any(same_path(str(p), cur) for p in files):
+            self.file_cb.addItem(f"{Path(cur).name}（其他位置）", cur)
+        if cur:
+            for i in range(self.file_cb.count()):
+                if self.file_cb.itemData(i) and same_path(self.file_cb.itemData(i), cur):
+                    self.file_cb.setCurrentIndex(i)
+                    break
+        self.file_cb.blockSignals(False)
+
+    def _on_file_chosen(self) -> None:
+        p = self.file_cb.currentData()
+        if p and not (self.path and same_path(p, self.path)):
+            self.open_file(p)
+
+    def _open_other(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "開啟影片", str(self.main._folder()), VIDEO_OPEN_FILTER)
+        if path:
+            self.open_file(path)
+
+    def open_file(self, path: str) -> None:
+        if self.job.running():
+            QMessageBox.information(self, APP_NAME, "匯出進行中，請稍候或先取消。")
+            return
+        self.main.ffmpeg = self.main.ffmpeg or find_ffmpeg()
+        ffprobe = find_ffprobe(self.main.ffmpeg)
+        if not self.main.ffmpeg or not ffprobe:
+            self.main._warn_ffmpeg()
+            return
+        try:
+            info = probe_video(path, ffprobe)
+        except Exception as e:
+            QMessageBox.warning(self, APP_NAME, f"無法讀取影片：{clean_error(e)}")
+            return
+        self.release()
+        self.path, self.info = str(path), info
+        self.refresh_file_list(select=self.path)
+        self.player.setSource(QUrl.fromLocalFile(self.path))
+        self.player.pause()                       # 載入第一個畫面
+        self._show_info()
+        dur = info["duration_ms"]
+        for e in (self.start_edit, self.end_edit):
+            e.blockSignals(True)
+            e.setMaximumTime(ms_to_qtime(dur))
+        self.start_edit.setTime(QTime(0, 0))
+        self.end_edit.setTime(ms_to_qtime(dur))
+        for e in (self.start_edit, self.end_edit):
+            e.blockSignals(False)
+        self.rot_cb.setCurrentIndex(0)
+        self.hflip_chk.setChecked(False)
+        self.speed_cb.setCurrentIndex(2)
+        self.res_cb.setCurrentIndex(0)
+        self.keep_audio_chk.setChecked(info["aindex"] is not None)
+        self.keep_audio_chk.setEnabled(info["aindex"] is not None)
+        self.timeline.set_message("時間軸載入中…")
+        if info["aindex"] is not None:
+            self.wave_loader.request(self.path, self.main.ffmpeg, dur)
+        else:
+            self._fallback_timeline()
+        self._set_enabled(True)
+        self._update_summary()
+        self.job_label.setText("")
+
+    def release(self, path=None) -> None:
+        """釋放目前開啟的影片（Windows 上被開啟的檔案無法改名或刪除）。"""
+        if self.path is None or (path is not None and not same_path(self.path, path)):
+            return
+        self.player.stop()
+        self.player.setSource(QUrl())
+        self.path = self.info = None
+        self.info_label.setText("尚未開啟影片")
+        self.timeline.set_message("選擇影片後顯示時間軸")
+        self._set_enabled(False)
+        QCoreApplication.processEvents()
+
+    def _show_info(self) -> None:
+        i = self.info
+        size = fmt_size(i["size"]) if i["size"] else "-"
+        br = f"{i['bitrate'] // 1000} kbps" if i["bitrate"] else "-"
+        rot = f"（含旋轉資訊 {i['rotation']}°）" if i["rotation"] else ""
+        self.info_label.setText(
+            f"<b>{Path(self.path).name}</b><br>"
+            f"解析度：{i['width']}×{i['height']}{rot}　影格率：{i['fps']:.2f} fps<br>"
+            f"影像：{i['vcodec']}　聲音：{i['acodec'] or '（無）'}<br>"
+            f"長度：{fmt_ms_fine(i['duration_ms'])}　大小：{size}　位元率：{br}")
+
+    def _set_enabled(self, on: bool) -> None:
+        busy = self.job.running()
+        for w in (self.prev_btn, self.play_btn, self.next_btn, self.slider, self.start_edit, self.end_edit,
+                  self.set_start_btn, self.set_end_btn, self.fast_rb, self.precise_rb, self.res_cb, self.rot_cb,
+                  self.hflip_chk, self.speed_cb, self.vfade_in, self.vfade_out, self.vol_db, self.afade_in,
+                  self.afade_out, self.quality_cb, self.preview_btn, self.export_btn, self.snap_btn,
+                  self.gif_btn, self.mp3_btn):
+            w.setEnabled(on and not busy)
+        if on and not busy and self.info:
+            has_a = self.info["aindex"] is not None
+            self.keep_audio_chk.setEnabled(has_a)
+            self.mp3_btn.setEnabled(has_a)
+        else:
+            self.keep_audio_chk.setEnabled(False)
+        self.file_cb.setEnabled(not busy)
+        self.open_btn.setEnabled(not busy)
+
+    # ---- 時間軸 ----
+    def _on_wave_loaded(self, path: str, data: dict) -> None:
+        if self.path and same_path(path, self.path):
+            self.timeline.set_data(data)
+            self._update_summary()
+
+    def _fallback_timeline(self) -> None:
+        """沒有聲音軌時，用空白資料當作純時間軸。"""
+        if not self.info:
+            return
+        n = max(1, self.info["duration_ms"] // 10)
+        self.timeline.set_data({"lo": array("h", [0]) * n, "hi": array("h", [0]) * n, "bucket_ms": 10,
+                                "duration": self.info["duration_ms"], "peak": 1})
+        self._update_summary()
+
+    def _on_timeline_range(self, s: int, e: int) -> None:
+        for edit, v in ((self.start_edit, s), (self.end_edit, e)):
+            edit.blockSignals(True)
+            edit.setTime(ms_to_qtime(v))
+            edit.blockSignals(False)
+        self._update_summary()
+
+    # ---- 播放 ----
+    def toggle(self) -> None:
+        if not self.path:
+            return
+        if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self.player.pause()
+        else:
+            self._stop_at = None
+            self.player.play()
+
+    def seek(self, ms: int) -> None:
+        if not self.path:
+            return
+        self._stop_at = None
+        dur = self.info["duration_ms"] if self.info else 0
+        self.player.setPosition(int(max(0, min(ms, dur))))
+
+    def step_frames(self, n: int) -> None:
+        if not self.path:
+            return
+        self.player.pause()
+        frame = 1000.0 / (self.info["fps"] if self.info else 30.0)
+        self.seek(int(round(self.player.position() + n * frame)))
+
+    def preview_clip(self) -> None:
+        s, e = self._range()
+        if self.path and e > s:
+            self.player.setPosition(s)
+            self._stop_at = e
+            self.player.play()
+
+    def _on_slider_release(self) -> None:
+        self._dragging = False
+        self.seek(self.slider.value())
+
+    def _update_time(self, pos: int) -> None:
+        self.time_label.setText(f"{fmt_ms_fine(pos)} / {fmt_ms_fine(self.player.duration())}")
+
+    def _on_position(self, pos: int) -> None:
+        if not self._dragging:
+            self.slider.setValue(pos)
+            self._update_time(pos)
+        self.timeline.set_playhead(pos)
+        if self._stop_at is not None and pos >= self._stop_at:
+            self._stop_at = None
+            self.player.pause()
+
+    def _on_state(self, state) -> None:
+        playing = state == QMediaPlayer.PlaybackState.PlayingState
+        self.play_btn.setIcon(self._icon_pause if playing else self._icon_play)
+        if playing:
+            self.main.player_bar.player.pause()   # 一次只播放一個
+
+    def _update_preview_audio(self) -> None:
+        self.audio.setMuted(not self.keep_audio_chk.isChecked())
+        self.audio.setVolume(min(1.0, self.vol.value() / 100 * 10 ** (self.vol_db.value() / 20)))
+
+    # ---- 設定摘要 ----
+    def _range(self) -> tuple[int, int]:
+        return qtime_to_ms(self.start_edit.time()), qtime_to_ms(self.end_edit.time())
+
+    def options(self) -> dict:
+        s, e = self._range()
+        return {
+            "start_ms": s, "end_ms": e, "precise": self.precise_rb.isChecked(),
+            "height": self.res_cb.currentData(), "rotate": self.rot_cb.currentData(),
+            "hflip": self.hflip_chk.isChecked(), "speed": self.speed_cb.currentData(),
+            "vfade_in": self.vfade_in.value(), "vfade_out": self.vfade_out.value(),
+            "keep_audio": self.keep_audio_chk.isChecked(), "volume_db": self.vol_db.value(),
+            "afade_in": self.afade_in.value(), "afade_out": self.afade_out.value(),
+            "crf": self.quality_cb.currentData(),
+        }
+
+    def _update_summary(self) -> None:
+        o = self.options()
+        s, e = o["start_ms"], o["end_ms"]
+        if e <= s:
+            self.len_label.setText("片段長度：⚠ 結束需晚於開始")
+            self.len_label.setStyleSheet("font-weight:bold; color:#c0392b;")
+        else:
+            spd = o["speed"]
+            extra = f"（{SPEEDS[self.speed_cb.currentIndex()][0]}，輸出約 {fmt_ms_fine((e - s) / spd)}）" if spd != 1 else ""
+            self.len_label.setText(f"片段長度：{fmt_ms_fine(e - s)}{extra}")
+            self.len_label.setStyleSheet("font-weight:bold;")
+        self.timeline.set_range(s, e)
+        self.timeline.set_fades(int(o["afade_in"] * 1000), int(o["afade_out"] * 1000))
+        self.view.set_transform(o["rotate"], o["hflip"])      # 即時預覽旋轉／翻轉
+        self.player.setPlaybackRate(o["speed"])               # 即時預覽速度
+        self._update_preview_audio()
+        effects = edit_needs_reencode({**o, "precise": False})
+        if o["precise"] or effects:
+            why = "精準剪輯" if o["precise"] and not effects else "已套用畫面效果"
+            note = f"{why}：會重新編碼影像（H.264），需要較長時間。"
+            if not o["precise"] and effects:
+                note = "已套用畫面效果，將自動改用精準剪輯（重新編碼影像）。"
+        else:
+            note = "快速無損：不重新編碼，速度快；起點會對齊最近的關鍵影格，可能略早。"
+        if o["keep_audio"] and (o["volume_db"] or o["afade_in"] or o["afade_out"] or o["speed"] != 1):
+            note += "聲音會重新編碼（AAC）。"
+        self.mode_note.setText(note)
+
+    # ---- 匯出 ----
+    def _check_ready(self, need_range: bool = True) -> dict | None:
+        if not self.path or not self.info:
+            return None
+        if self.job.running():
+            QMessageBox.information(self, APP_NAME, "目前有匯出正在進行。")
+            return None
+        o = self.options()
+        if need_range:
+            dur = (o["end_ms"] - o["start_ms"]) / 1000
+            if dur < 0.1:
+                QMessageBox.warning(self, APP_NAME, "結束時間需晚於開始時間。")
+                return None
+            out_dur = dur / o["speed"]
+            if o["vfade_in"] + o["vfade_out"] > out_dur or o["afade_in"] + o["afade_out"] > out_dur:
+                QMessageBox.warning(self, APP_NAME, "淡入＋淡出的秒數不能超過輸出片段長度。")
+                return None
+        return o
+
+    def _ask_save(self, title: str, suffix: str, filt: str) -> str | None:
+        src = Path(self.path)
+        folder = src.parent if src.parent.exists() else self.main._folder()
+        default = unique_path(folder / f"{src.stem}{suffix}")
+        out, _ = QFileDialog.getSaveFileName(self, title, str(default), filt)
+        if not out:
+            return None
+        ext = Path(default).suffix
+        if not Path(out).suffix:
+            out += ext
+        if same_path(out, self.path):
+            QMessageBox.warning(self, APP_NAME, "不能覆蓋正在編輯的原始影片，請換一個檔名。")
+            return None
+        return out
+
+    def export_mp4(self) -> None:
+        o = self._check_ready()
+        if not o:
+            return
+        out = self._ask_save("匯出 MP4", "_剪輯.mp4", "MP4 影片 (*.mp4)")
+        if out:
+            self._run(build_video_export_args(self.path, out, self.info, o), out,
+                      int((o["end_ms"] - o["start_ms"]) / o["speed"]), "MP4")
+
+    def export_gif(self) -> None:
+        o = self._check_ready()
+        if not o:
+            return
+        out_dur = (o["end_ms"] - o["start_ms"]) / 1000 / o["speed"]
+        if out_dur > 30 and QMessageBox.question(
+                self, APP_NAME, f"片段約 {out_dur:.0f} 秒，GIF 檔案可能很大，確定要匯出嗎？") != QMessageBox.StandardButton.Yes:
+            return
+        out = self._ask_save("匯出 GIF", "_剪輯.gif", "GIF 動畫 (*.gif)")
+        if out:
+            self._run(build_gif_args(self.path, out, self.info, o), out, int(out_dur * 1000), "GIF")
+
+    def export_mp3(self) -> None:
+        o = self._check_ready()
+        if not o or self.info["aindex"] is None:
+            return
+        out = self._ask_save("匯出聲音為 MP3", "_剪輯.mp3", "MP3 音訊 (*.mp3)")
+        if out:
+            self._run(build_mp3_args(self.path, out, self.info, o), out,
+                      int((o["end_ms"] - o["start_ms"]) / o["speed"]), "MP3")
+
+    def export_snapshot(self) -> None:
+        o = self._check_ready(need_range=False)
+        if not o:
+            return
+        self.player.pause()
+        pos = self.player.position()
+        stamp = fmt_ms_fine(pos).replace(":", "-").replace(".", "_")
+        out = self._ask_save("擷取目前畫面", f"_{stamp}.png", "PNG 圖片 (*.png);;JPEG 圖片 (*.jpg)")
+        if out:
+            self._run(build_snapshot_args(self.path, out, self.info, o, pos), out, 0, "畫面")
+
+    def _run(self, args: list[str], out: str, total_ms: int, what: str) -> None:
+        self._job_out, self._job_what = out, what
+        self.job_bar.setVisible(True)
+        self.cancel_job_btn.setVisible(True)
+        self.job_label.setText(f"匯出{what}中…")
+        self.job.start(self.main.ffmpeg, args, total_ms)
+        self._set_enabled(True)
+
+    def _on_job_progress(self, pct: int) -> None:
+        if pct < 0:
+            self.job_bar.setRange(0, 0)
+        else:
+            self.job_bar.setRange(0, 100)
+            self.job_bar.setValue(pct)
+
+    def _on_job_done(self, ok: bool, msg: str) -> None:
+        self.job_bar.setVisible(False)
+        self.cancel_job_btn.setVisible(False)
+        out, self._job_out = self._job_out, None
+        self._set_enabled(self.path is not None)
+        if ok and out and Path(out).exists():
+            self.job_label.setText(f"✔ 已匯出{self._job_what}：{Path(out).name}")
+            self.main.statusBar().showMessage(f"已匯出：{out}", 8000)
+            if out.lower().endswith((".mp3", ".mp4")):
+                self.main.refresh_files(select=self.main._selected_path())
+        else:
+            if out:
+                Path(out).unlink(missing_ok=True)           # 刪除不完整的輸出檔
+            self.job_label.setText("已取消匯出" if msg == "已取消" else f"✘ 匯出失敗：{msg}")
+            if msg != "已取消":
+                QMessageBox.warning(self, APP_NAME, f"匯出失敗：\n{msg}")
+
+    def shutdown(self) -> None:
+        if self.job.running():
+            self.job.cancel()
+            if self.job.proc:
+                self.job.proc.waitForFinished(2000)
+        self.release()
+
+
 # ===========================================================================
 # 主視窗
 # ===========================================================================
@@ -1589,9 +2702,16 @@ class MainWindow(QMainWindow):
         self.tabs = QTabWidget()
         self.tabs.addTab(self._build_download_tab(), "⬇  下載")
         self.tabs.addTab(self._build_manager_tab(), "🎵  檔案管理與剪輯")
+        self.video_tab = VideoEditorTab(self)
+        self.tabs.addTab(self.video_tab, "🎬  影片剪輯")
+        self.tabs.currentChanged.connect(
+            lambda i: self.tabs.widget(i) is not self.video_tab and self.video_tab.player.pause())
         self.player_bar = PlayerBar()
         self.player_bar.error.connect(lambda m: self.statusBar().showMessage(f"播放失敗：{m}", 8000))
         self.player_bar.player.positionChanged.connect(self._on_player_position)
+        self.player_bar.video_detached.connect(lambda: self.pv_stack.setCurrentIndex(0))
+        self.player_bar.player.playbackStateChanged.connect(        # 一次只播放一個
+            lambda st: st == QMediaPlayer.PlaybackState.PlayingState and self.video_tab.player.pause())
         self.wave_loader.loaded.connect(self._on_wave_loaded)
         self.wave_loader.failed.connect(self._on_wave_failed)
 
@@ -1636,7 +2756,12 @@ class MainWindow(QMainWindow):
         self.thumb_label.setFixedSize(320, 180)
         self.thumb_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.thumb_label.setStyleSheet("background:#eeeeee; color:#888; border-radius:6px;")
-        ph.addWidget(self.thumb_label)
+        self.pv_stack = QStackedWidget()
+        self.pv_stack.setFixedSize(320, 180)
+        self.pv_stack.addWidget(self.thumb_label)      # 0：封面
+        self.pv_video = VideoView()                     # 1：線上預覽影片
+        self.pv_stack.addWidget(self.pv_video)
+        ph.addWidget(self.pv_stack)
         info = QVBoxLayout()
         form = QFormLayout()
         self.pv_title = QLabel("-")
@@ -1644,13 +2769,16 @@ class MainWindow(QMainWindow):
         self.pv_title.setStyleSheet("font-size:15px; font-weight:bold;")
         self.pv_uploader, self.pv_duration = QLabel("-"), QLabel("-")
         self.pv_site, self.pv_date = QLabel("-"), QLabel("-")
-        for lbl in (self.pv_title, self.pv_uploader, self.pv_duration, self.pv_site, self.pv_date):
+        self.pv_quality = QLabel("-")
+        for lbl in (self.pv_title, self.pv_uploader, self.pv_duration, self.pv_site, self.pv_date,
+                    self.pv_quality):
             lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         form.addRow("標題：", self.pv_title)
         form.addRow("上傳者：", self.pv_uploader)
         form.addRow("長度：", self.pv_duration)
         form.addRow("來源：", self.pv_site)
         form.addRow("上傳日期：", self.pv_date)
+        form.addRow("最高畫質：", self.pv_quality)
         info.addLayout(form)
         self.pv_note = QLabel("")
         self.pv_note.setStyleSheet("color:#b35c00;")
@@ -1660,7 +2788,14 @@ class MainWindow(QMainWindow):
         self.listen_btn = QPushButton("▶ 線上試聽")
         self.listen_btn.setEnabled(False)
         self.listen_btn.setToolTip("直接串流播放，不需先下載（部分網站可能不支援）")
-        info.addWidget(self.listen_btn, alignment=Qt.AlignmentFlag.AlignLeft)
+        self.vpreview_btn = QPushButton("🎬 線上預覽影片")
+        self.vpreview_btn.setEnabled(False)
+        self.vpreview_btn.setToolTip("在左側直接播放影片畫面（用下方播放列控制）；部分網站可能不支援")
+        brow = QHBoxLayout()
+        brow.addWidget(self.listen_btn)
+        brow.addWidget(self.vpreview_btn)
+        brow.addStretch()
+        info.addLayout(brow)
         ph.addLayout(info, 1)
         lay.addWidget(pv)
 
@@ -1672,19 +2807,34 @@ class MainWindow(QMainWindow):
         self.browse_btn = QPushButton("瀏覽…")
         g.addWidget(self.dir_edit, 0, 1, 1, 3)
         g.addWidget(self.browse_btn, 0, 4)
-        g.addWidget(QLabel("MP3 品質："), 1, 0)
-        self.bitrate_cb = QComboBox()
-        for text, val in BITRATES:
-            self.bitrate_cb.addItem(text, val)
-        g.addWidget(self.bitrate_cb, 1, 1)
+        g.addWidget(QLabel("下載格式："), 1, 0)
+        self.media_cb = QComboBox()
+        for text, val in MEDIA_TYPES:
+            self.media_cb.addItem(text, val)
+        g.addWidget(self.media_cb, 1, 1)
         g.addWidget(QLabel("瀏覽器 Cookies："), 1, 2)
         self.browser_cb = QComboBox()
         for text, val in BROWSERS:
             self.browser_cb.addItem(text, val)
         self.browser_cb.setToolTip("需登入或有年齡限制的內容，可借用瀏覽器的登入狀態")
         g.addWidget(self.browser_cb, 1, 3, 1, 2)
+        g.addWidget(QLabel("MP3 品質："), 2, 0)
+        self.bitrate_cb = QComboBox()
+        for text, val in BITRATES:
+            self.bitrate_cb.addItem(text, val)
+        g.addWidget(self.bitrate_cb, 2, 1)
+        g.addWidget(QLabel("影片畫質："), 2, 2)
+        self.quality_cb = QComboBox()
+        for text, val in VIDEO_QUALITIES:
+            self.quality_cb.addItem(text, val)
+        self.quality_cb.setToolTip("最高下載到此解析度；影片本身較低時以影片為準")
+        g.addWidget(self.quality_cb, 2, 3, 1, 2)
         self.thumb_chk = QCheckBox("嵌入封面圖")
-        g.addWidget(self.thumb_chk, 2, 1)
+        g.addWidget(self.thumb_chk, 3, 1)
+        self.compat_chk = QCheckBox("相容性優先（H.264＋AAC，所有播放器都能播）")
+        self.compat_chk.setToolTip("取消勾選可取得更高畫質（如 4K 的 VP9／AV1），但部分播放器或剪輯軟體可能無法開啟")
+        self.compat_chk.setChecked(True)
+        g.addWidget(self.compat_chk, 3, 3, 1, 2)
         g.setColumnStretch(1, 1)
         g.setColumnStretch(3, 1)
         lay.addWidget(opt)
@@ -1735,12 +2885,13 @@ class MainWindow(QMainWindow):
         self.paste_btn.clicked.connect(self._paste)
         self.preview_btn.clicked.connect(self._preview_url)
         self.listen_btn.clicked.connect(self._listen)
+        self.vpreview_btn.clicked.connect(self._vpreview)
         self.browse_btn.clicked.connect(self._browse)
         self.dir_edit.editingFinished.connect(self.refresh_files)
         self.download_btn.clicked.connect(self._download)
         self.cancel_btn.clicked.connect(self._cancel_download)
-        self.play_dl_btn.clicked.connect(
-            lambda: self._last_download and self.player_bar.play_file(self._last_download))
+        self.play_dl_btn.clicked.connect(self._play_last_download)
+        self.media_cb.currentIndexChanged.connect(lambda _: self._on_media_changed())
         self.goto_mgr_btn.clicked.connect(self._goto_last_in_manager)
         return w
 
@@ -1770,6 +2921,7 @@ class MainWindow(QMainWindow):
     def _on_url_changed(self, text: str) -> None:
         if self._preview and self._preview.get("url") != text.strip():
             self.listen_btn.setEnabled(False)
+            self.vpreview_btn.setEnabled(False)
 
     def _busy(self) -> bool:
         if self._thread is not None or self._dy_resolver is not None:
@@ -1796,8 +2948,11 @@ class MainWindow(QMainWindow):
 
     def _set_dl_running(self, running: bool) -> None:
         for wdg in (self.url_edit, self.paste_btn, self.preview_btn, self.download_btn,
-                    self.dir_edit, self.browse_btn, self.bitrate_cb, self.browser_cb, self.thumb_chk):
+                    self.dir_edit, self.browse_btn, self.bitrate_cb, self.browser_cb, self.thumb_chk,
+                    self.media_cb, self.quality_cb, self.compat_chk):
             wdg.setEnabled(not running)
+        if not running:
+            self._on_media_changed()
         self.cancel_btn.setEnabled(running and (isinstance(self._worker, DownloadWorker)
                                                 or self._dy_resolver is not None))
 
@@ -1868,10 +3023,14 @@ class MainWindow(QMainWindow):
         self._preview = None
         self.thumb_label.setPixmap(QPixmap())
         self.thumb_label.setText(msg)
-        for lbl in (self.pv_title, self.pv_uploader, self.pv_duration, self.pv_site, self.pv_date):
+        for lbl in (self.pv_title, self.pv_uploader, self.pv_duration, self.pv_site, self.pv_date,
+                    self.pv_quality):
             lbl.setText("-")
         self.pv_note.setText("")
         self.listen_btn.setEnabled(False)
+        self.vpreview_btn.setEnabled(False)
+        if self.pv_stack.currentIndex() == 1:
+            self.player_bar.release()
 
     def _show_preview(self, d: dict) -> None:
         self._preview = d
@@ -1890,18 +3049,28 @@ class MainWindow(QMainWindow):
         self.pv_duration.setText(fmt_ms(dur * 1000) if dur else "未知")
         self.pv_site.setText("抖音 Douyin" if d["site"] == "Douyin" else d["site"])
         self.pv_date.setText(d["upload_date"])
+        mh = d.get("max_height") or 0
+        self.pv_quality.setText(f"{mh}p" if mh else "—")
         self.pv_note.setText("※ 這是播放清單網址，將只下載第一首。" if d.get("is_playlist") else "")
         self.listen_btn.setEnabled(bool(d.get("stream_url")))
+        self.vpreview_btn.setEnabled(bool(d.get("video_url")))
         if self.dl_bar.maximum() == 0:
             self.dl_bar.setRange(0, 100)
             self.dl_bar.setValue(0)
-            self.dl_label.setText("預覽完成，可按「線上試聽」或「下載 MP3」")
+            self.dl_label.setText(f"預覽完成，可按「線上試聽」或「{self.download_btn.text().strip().lstrip('⬇').strip()}」")
 
     def _on_preview_failed(self, msg: str) -> None:
         self._clear_preview("預覽失敗")
         self.dl_bar.setRange(0, 100)
         self.dl_bar.setValue(0)
         self.dl_label.setText(f"✘ 預覽失敗：{msg[:200]}")
+
+    def _vpreview(self) -> None:
+        d = self._preview
+        if d and d.get("video_url"):
+            self.pv_stack.setCurrentIndex(1)
+            self.player_bar.play_video(d["video_url"], d.get("audio_url"), d["title"],
+                                       d.get("pixmap"), self.pv_video.item)
 
     def _listen(self) -> None:
         if self._preview and self._preview.get("stream_url"):
@@ -1922,7 +3091,10 @@ class MainWindow(QMainWindow):
             self._clear_preview("讀取中…")
         opt = {
             "output_dir": self.dir_edit.text().strip() or "downloads",
+            "media": self.media_cb.currentData(),
             "bitrate": self.bitrate_cb.currentData(),
+            "height": self.quality_cb.currentData(),
+            "compat": self.compat_chk.isChecked(),
             "browser": self.browser_cb.currentData(),
             "thumbnail": self.thumb_chk.isChecked(),
             "ffmpeg": self.ffmpeg,
@@ -1961,6 +3133,23 @@ class MainWindow(QMainWindow):
             self.dl_bar.setRange(0, 100)
             self.dl_bar.setValue(pct)
         self.dl_label.setText(text)
+
+    def _on_media_changed(self) -> None:
+        """依下載格式切換可用的選項與按鈕文字。"""
+        mp4 = self.media_cb.currentData() == "mp4"
+        self.download_btn.setText("⬇  下載 MP4" if mp4 else "⬇  下載 MP3")
+        busy = self._thread is not None or self._dy_resolver is not None
+        self.bitrate_cb.setEnabled(not mp4 and not busy)
+        self.quality_cb.setEnabled(mp4 and not busy)
+        self.compat_chk.setEnabled(mp4 and not busy)
+
+    def _play_last_download(self) -> None:
+        if not self._last_download:
+            return
+        if self._last_download.lower().endswith(".mp4"):   # 影片用系統預設播放器開啟
+            QDesktopServices.openUrl(QUrl.fromLocalFile(self._last_download))
+        else:
+            self.player_bar.play_file(self._last_download)
 
     def _on_dl_done(self, path: str) -> None:
         self._last_download = path
@@ -2016,8 +3205,8 @@ class MainWindow(QMainWindow):
             top.addWidget(b)
         lay.addLayout(top)
 
-        self.table = QTableWidget(0, 6)
-        self.table.setHorizontalHeaderLabels(["檔名", "長度", "大小", "位元率", "演出者", "修改時間"])
+        self.table = QTableWidget(0, 7)
+        self.table.setHorizontalHeaderLabels(["檔名", "長度", "大小", "位元率", "演出者", "修改時間", "類型"])
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -2025,7 +3214,7 @@ class MainWindow(QMainWindow):
         self.table.setAlternatingRowColors(True)
         hh = self.table.horizontalHeader()
         hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        for c in range(1, 6):
+        for c in range(1, 7):
             hh.setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
         self.table.setSortingEnabled(True)
         self.table.sortItems(5, Qt.SortOrder.DescendingOrder)
@@ -2041,9 +3230,14 @@ class MainWindow(QMainWindow):
         self.m_tag_btn = QPushButton("編輯標籤")
         self.m_delete_btn = QPushButton("刪除 (Del)")
         self.m_reveal_btn = QPushButton("在檔案總管中顯示")
+        self.m_open_btn = QPushButton("以預設程式開啟")
+        self.m_video_btn = QPushButton("🎬 影片剪輯")
+        self.m_video_btn.setToolTip("在「影片剪輯」分頁開啟這支 MP4")
+        self.m_open_btn.setToolTip("MP4 影片請用這個觀看畫面（下方播放列只播放聲音）")
         act.addWidget(self.count_label)
         act.addStretch()
-        for b in (self.m_play_btn, self.m_rename_btn, self.m_tag_btn, self.m_delete_btn, self.m_reveal_btn):
+        for b in (self.m_play_btn, self.m_open_btn, self.m_video_btn, self.m_rename_btn, self.m_tag_btn,
+                  self.m_delete_btn, self.m_reveal_btn):
             act.addWidget(b)
         tpl.addLayout(act)
 
@@ -2128,6 +3322,8 @@ class MainWindow(QMainWindow):
         self.m_tag_btn.clicked.connect(self._edit_tags)
         self.m_delete_btn.clicked.connect(self._delete)
         self.m_reveal_btn.clicked.connect(self._reveal)
+        self.m_open_btn.clicked.connect(self._open_default)
+        self.m_video_btn.clicked.connect(self._open_in_video_editor)
         QShortcut(QKeySequence(Qt.Key.Key_F2), self.table, self._rename,
                   context=Qt.ShortcutContext.WidgetShortcut)
         QShortcut(QKeySequence(QKeySequence.StandardKey.Delete), self.table, self._delete,
@@ -2162,7 +3358,9 @@ class MainWindow(QMainWindow):
             self.table.setSortingEnabled(True)
             self._on_file_selected()
             return
-        files = [p for p in folder.rglob("*.mp3") if p.is_file()][:3000]
+        files = [p for p in folder.rglob("*")
+                 if p.suffix.lower() in MEDIA_EXTS and p.is_file()
+                 and not any(part.startswith((".", "~")) for part in p.relative_to(folder).parts)][:3000]
         self.table.setRowCount(len(files))
         for r, p in enumerate(files):
             st = p.stat()
@@ -2179,13 +3377,17 @@ class MainWindow(QMainWindow):
             self.table.setItem(r, 4, QTableWidgetItem(meta["artist"]))
             mt = datetime.fromtimestamp(st.st_mtime)
             self.table.setItem(r, 5, SortItem(mt.strftime("%Y-%m-%d %H:%M"), st.st_mtime))
+            kind = QTableWidgetItem(p.suffix[1:].upper())
+            kind.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.table.setItem(r, 6, kind)
             for c in (1, 2, 3):
                 self.table.item(r, c).setTextAlignment(
                     Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.table.setSortingEnabled(True)
         self.table.sortItems(sort_col, sort_ord)
         total = sum(p.stat().st_size for p in files)
-        self.count_label.setText(f"共 {len(files)} 個 MP3，{fmt_size(total)}")
+        n_mp4 = sum(1 for p in files if p.suffix.lower() == ".mp4")
+        self.count_label.setText(f"共 {len(files)} 個檔案（MP3 {len(files) - n_mp4}、MP4 {n_mp4}），{fmt_size(total)}")
         self._apply_filter()
         if select:
             for r in range(self.table.rowCount()):
@@ -2194,6 +3396,8 @@ class MainWindow(QMainWindow):
                     self.table.scrollToItem(self.table.item(r, 0))
                     break
         self._on_file_selected()
+        if hasattr(self, "video_tab"):
+            self.video_tab.refresh_file_list(keep=True)
 
     def _apply_filter(self) -> None:
         kw = self.search_edit.text().strip().lower()
@@ -2214,20 +3418,22 @@ class MainWindow(QMainWindow):
         return int(self.table.item(r, 1).data(SORT_ROLE) or 0) if r >= 0 else 0
 
     def _set_file_actions(self, on: bool) -> None:
-        for b in (self.m_play_btn, self.m_rename_btn, self.m_tag_btn, self.m_delete_btn,
+        for b in (self.m_play_btn, self.m_open_btn, self.m_rename_btn, self.m_tag_btn, self.m_delete_btn,
                   self.m_reveal_btn, self.start_edit, self.end_edit, self.set_start_btn,
                   self.set_end_btn, self.fade_in, self.fade_out, self.clip_preview_btn,
                   self.clip_save_btn, self.overwrite_chk):
             b.setEnabled(on)
         if mutagen is None:
             self.m_tag_btn.setEnabled(False)
+        sel = self._selected_path() or ""
+        self.m_video_btn.setEnabled(on and sel.lower().endswith(".mp4"))
 
     def _on_file_selected(self) -> None:
         path = self._selected_path()
         self._set_file_actions(bool(path) and self._trim_proc is None)
         if not path:
             self.clip_len_label.setText("片段長度：-")
-            self.waveform.set_message("請在上方列表選擇一個 MP3 檔案")
+            self.waveform.set_message("請在上方列表選擇一個 MP3 或 MP4 檔案")
             return
         dur = self._selected_duration()
         for e in (self.start_edit, self.end_edit):
@@ -2302,6 +3508,23 @@ class MainWindow(QMainWindow):
         folder.mkdir(parents=True, exist_ok=True)
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
 
+    def _open_in_video_editor(self) -> None:
+        path = self._selected_path()
+        if path and path.lower().endswith(".mp4"):
+            self.player_bar.release(path)
+            self.tabs.setCurrentWidget(self.video_tab)
+            self.video_tab.open_file(path)
+
+    def _release_file(self, path) -> None:
+        """改名、刪除、覆蓋前先釋放所有播放器對此檔案的佔用。"""
+        self.player_bar.release(path)
+        self.video_tab.release(path)
+
+    def _open_default(self) -> None:
+        path = self._selected_path()
+        if path:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+
     def _reveal(self) -> None:
         path = self._selected_path()
         if path:
@@ -2312,20 +3535,20 @@ class MainWindow(QMainWindow):
         if not src:
             return
         src = Path(src)
-        new, ok = QInputDialog.getText(self, "重新命名", "新檔名（不含 .mp3）：", text=src.stem)
+        new, ok = QInputDialog.getText(self, "重新命名", f"新檔名（不含 {src.suffix}）：", text=src.stem)
         new = new.strip()
         if not ok or not new or new == src.stem:
             return
-        if new.lower().endswith(".mp3"):
-            new = new[:-4].strip()
+        if new.lower().endswith(src.suffix.lower()):
+            new = new[: -len(src.suffix)].strip()
         if any(c in new for c in INVALID_CHARS) or new in (".", ".."):
             QMessageBox.warning(self, APP_NAME, f"檔名不能包含以下字元：{INVALID_CHARS}")
             return
-        dst = src.with_name(new + ".mp3")
+        dst = src.with_name(new + src.suffix)
         if dst.exists() and not same_path(dst, src):
             QMessageBox.warning(self, APP_NAME, f"「{dst.name}」已存在，請換一個名稱。")
             return
-        self.player_bar.release(src)
+        self._release_file(src)
         try:
             src.rename(dst)
         except OSError as e:
@@ -2345,7 +3568,7 @@ class MainWindow(QMainWindow):
             return
         if dlg.exec() == QDialog.DialogCode.Accepted:
             try:
-                self.player_bar.release(path)
+                self._release_file(path)
                 dlg.save()
             except Exception as e:
                 QMessageBox.warning(self, APP_NAME, f"儲存標籤失敗：{e}")
@@ -2361,7 +3584,7 @@ class MainWindow(QMainWindow):
         r = QMessageBox.question(self, "刪除檔案", f"確定要將「{name}」移到資源回收筒嗎？")
         if r != QMessageBox.StandardButton.Yes:
             return
-        self.player_bar.release(path)
+        self._release_file(path)
         ok, _ = QFile.moveToTrash(path)
         if not ok:
             r = QMessageBox.question(self, "刪除檔案", "無法移到資源回收筒，要直接永久刪除嗎？")
@@ -2388,8 +3611,13 @@ class MainWindow(QMainWindow):
             self.clip_len_label.setText(f"片段長度：{fmt_ms(e - s)}（{(e - s) / 1000:.1f} 秒）")
             self.clip_len_label.setStyleSheet("font-weight:bold;")
         lossless = self.fade_in.value() == 0 and self.fade_out.value() == 0
-        self.trim_note.setText("無損剪輯（不重新編碼）" if lossless
-                               else "有淡入淡出：會以原位元率重新編碼")
+        is_mp4 = (self._selected_path() or "").lower().endswith(".mp4")
+        if is_mp4:
+            self.trim_note.setText("影片無損剪輯（起點對齊關鍵影格，可能略早）" if lossless
+                                   else "淡入淡出：只重新編碼聲音，影像不變")
+        else:
+            self.trim_note.setText("無損剪輯（不重新編碼）" if lossless
+                                   else "有淡入淡出：會以原位元率重新編碼")
         self.waveform.set_range(s, e)
         self.waveform.set_fades(int(self.fade_in.value() * 1000), int(self.fade_out.value() * 1000))
 
@@ -2434,25 +3662,34 @@ class MainWindow(QMainWindow):
                 return
             final = src
         else:
-            default = unique_path(src.with_name(f"{src.stem}_剪輯.mp3"))
-            out, _ = QFileDialog.getSaveFileName(self, "儲存剪輯", str(default), "MP3 音訊 (*.mp3)")
+            ext = src.suffix.lower()
+            label = "MP4 影片 (*.mp4)" if ext == ".mp4" else "MP3 音訊 (*.mp3)"
+            default = unique_path(src.with_name(f"{src.stem}_剪輯{ext}"))
+            out, _ = QFileDialog.getSaveFileName(self, "儲存剪輯", str(default), label)
             if not out:
                 return
-            final = Path(out if out.lower().endswith(".mp3") else out + ".mp3")
+            final = Path(out if out.lower().endswith(ext) else out + ext)
             overwrite = same_path(final, src)
-        tmp = final.with_name(f"~trim_{os.getpid()}_{final.stem}.mp3")
+        is_mp4 = src.suffix.lower() == ".mp4"
+        tmp = final.with_name(f"~trim_{os.getpid()}_{final.stem}{src.suffix.lower()}")
 
-        args = ["-hide_banner", "-nostdin", "-y", "-progress", "pipe:1", "-nostats", "-ss", f"{s / 1000:.3f}", "-i", str(src), "-t", f"{dur:.3f}",
-                "-map", "0:a:0", "-map", "0:v?", "-map_metadata", "0", "-id3v2_version", "3"]
-        if fi == 0 and fo == 0:
-            args += ["-c", "copy"]  # 無損：直接複製音訊幀
+        args = ["-hide_banner", "-nostdin", "-y", "-progress", "pipe:1", "-nostats",
+                "-ss", f"{s / 1000:.3f}", "-i", str(src), "-t", f"{dur:.3f}"]
+        if is_mp4:   # 影片：影像在前、聲音在後；保留標籤；把索引放在檔頭方便網路播放
+            args += ["-map", "0:v?", "-map", "0:a?", "-map_metadata", "0", "-movflags", "+faststart"]
+        else:
+            args += ["-map", "0:a:0", "-map", "0:v?", "-map_metadata", "0", "-id3v2_version", "3"]
+        filters = []
+        if fi:
+            filters.append(f"afade=t=in:st=0:d={fi}")
+        if fo:
+            filters.append(f"afade=t=out:st={max(0.0, dur - fo):.3f}:d={fo}")
+        if not filters:
+            args += ["-c", "copy"]  # 無損：直接複製，不重新編碼
+        elif is_mp4:
+            args += ["-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-af", ",".join(filters)]
         else:
             br = (read_mp3_info(src)["bitrate"] or 192)
-            filters = []
-            if fi:
-                filters.append(f"afade=t=in:st=0:d={fi}")
-            if fo:
-                filters.append(f"afade=t=out:st={max(0.0, dur - fo):.3f}:d={fo}")
             args += ["-c:v", "copy", "-c:a", "libmp3lame", "-b:a", f"{br}k", "-af", ",".join(filters)]
         args.append(str(tmp))
 
@@ -2505,7 +3742,7 @@ class MainWindow(QMainWindow):
             self._on_file_selected()
             return
         try:
-            self.player_bar.release(final)
+            self._release_file(final)
             os.replace(tmp, final)
         except OSError as e:
             tmp.unlink(missing_ok=True)
@@ -2545,6 +3782,10 @@ class MainWindow(QMainWindow):
         default_dir = str(Path.home() / "Music" / "MP3 Downloads")
         self.dir_edit.setText(s.value("output_dir", default_dir))
         self.bitrate_cb.setCurrentIndex(int(s.value("bitrate_idx", 1)))
+        self.media_cb.setCurrentIndex(int(s.value("media_idx", 0)))
+        self.quality_cb.setCurrentIndex(int(s.value("quality_idx", 0)))
+        self.compat_chk.setChecked(s.value("compat", True, type=bool))
+        self._on_media_changed()
         self.browser_cb.setCurrentIndex(int(s.value("browser_idx", 0)))
         self.thumb_chk.setChecked(s.value("thumbnail", True, type=bool))
         self.player_bar.vol.setValue(int(s.value("volume", 80)))
@@ -2556,13 +3797,17 @@ class MainWindow(QMainWindow):
         s = self.settings
         s.setValue("output_dir", self.dir_edit.text())
         s.setValue("bitrate_idx", self.bitrate_cb.currentIndex())
+        s.setValue("media_idx", self.media_cb.currentIndex())
+        s.setValue("quality_idx", self.quality_cb.currentIndex())
+        s.setValue("compat", self.compat_chk.isChecked())
         s.setValue("browser_idx", self.browser_cb.currentIndex())
         s.setValue("thumbnail", self.thumb_chk.isChecked())
         s.setValue("volume", self.player_bar.vol.value())
         s.setValue("geometry", self.saveGeometry())
 
     def closeEvent(self, event) -> None:
-        if self._thread is not None or self._trim_proc is not None or self._dy_resolver is not None:
+        if (self._thread is not None or self._trim_proc is not None or self._dy_resolver is not None
+                or self.video_tab.job.running()):
             r = QMessageBox.question(self, APP_NAME, "仍有工作進行中，確定要關閉嗎？")
             if r != QMessageBox.StandardButton.Yes:
                 event.ignore()
@@ -2577,6 +3822,7 @@ class MainWindow(QMainWindow):
         if self._trim_proc is not None:
             self._trim_proc.kill()
             self._trim_proc.waitForFinished(2000)
+        self.video_tab.shutdown()
         self.player_bar.release()
         self._save_settings()
         event.accept()
